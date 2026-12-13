@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import type { ToolRendererResolver } from "@earendil-works/pi-coding-agent";
 import { Container, Text, replaceControlCharacters, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
@@ -17,6 +18,10 @@ const labels: Record<string, string> = {
 };
 const commandTools = new Set(["bash", "powershell"]);
 const previewLimit = 3;
+const garbledWslProxyWarning = Buffer.from(
+  "wsl: 检测到 localhost 代理配置，但未镜像到 WSL。NAT 模式下的 WSL 不支持 localhost 代理。",
+  "utf16le",
+).toString("utf8");
 
 function cleanLine(text: string): string {
   return replaceControlCharacters(stripTerminalSequences(text).replace(/\t/g, "    "));
@@ -29,6 +34,21 @@ function oneLine(text: string): string {
 function resultLines(text: string): string[] {
   if (text === "") return [];
   return text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+}
+
+function normalizeBashOutput(lines: string[]): (string | null)[] {
+  const normalized: (string | null)[] = [];
+  for (const [index, rawLine] of lines.entries()) {
+    let line = rawLine;
+    // A misdecoded UTF-16LE newline leaves its final NUL at the start of the next line.
+    if (normalized.at(-1) === null && line.startsWith("\0")) {
+      line = line.slice(1);
+      if (line === "" && index === lines.length - 1) break;
+    }
+    const isWarning = line === garbledWslProxyWarning || line === `${garbledWslProxyWarning}\r\0`;
+    normalized.push(isWarning ? null : line);
+  }
+  return normalized;
 }
 
 function lineComponent(lines: string[], padding: number) {
@@ -85,11 +105,14 @@ export const renderToolTree: ToolRendererResolver = (toolName, next) => {
       const images = result.content.filter((block) => block.type === "image").length;
       const details = result.details;
       const lines = resultLines(text);
+      const displayLines = toolName === "bash" ? normalizeBashOutput(lines) : lines;
       const padding = context.outputPad;
       if (expanded) {
         const component = new Container();
         const heading = context.isError ? theme.fg("error", "  └─ 执行失败") : theme.fg("muted", "  └─ 输出");
-        const body = lines.map(cleanLine).join("\n") || (images ? `${images} 张图片` : "（无文本输出）");
+        const body = displayLines.map((line) => line === null
+          ? "WSL 检测到 localhost 代理，但未同步到 WSL（NAT 模式不支持 localhost 代理）"
+          : cleanLine(line)).join("\n") || (images ? `${images} 张图片` : "（无文本输出）");
         component.addChild(new Text(`${heading}\n${body}`, padding, 0));
         const diff = typeof details?.diff === "string" ? details.diff : "";
         if (diff) component.addChild(new Text(resultLines(diff).map(cleanLine).join("\n"), padding, 0));
@@ -104,8 +127,9 @@ export const renderToolTree: ToolRendererResolver = (toolName, next) => {
         return component;
       }
 
+      const previewLines = displayLines.filter((line) => line !== null);
       const preview = shell || context.isError
-        ? lines.slice(0, context.isError ? 1 : previewLimit).map((line) => theme.fg("toolOutput", `     ${cleanLine(line)}`))
+        ? previewLines.slice(0, context.isError ? 1 : previewLimit).map((line) => theme.fg("toolOutput", `     ${cleanLine(line)}`))
         : [];
       if (isPartial) return lineComponent(preview, padding);
 
@@ -120,12 +144,13 @@ export const renderToolTree: ToolRendererResolver = (toolName, next) => {
         const content = text.replace(/\n\n\[\d+ more lines in file\. Use offset=\d+ to continue\.\]$/, "");
         summary = `Read ${typeof shown === "number" ? shown : resultLines(content).length} lines`;
       } else if (shell) {
-        summary = lines.length ? `命令结束 · ${typeof shown === "number" ? shown : lines.length} 行输出` : "命令结束 · 无输出";
+        summary = displayLines.length ? `命令结束 · ${typeof shown === "number" ? shown : displayLines.length} 行输出` : "命令结束 · 无输出";
       } else if (toolName === "edit" || toolName === "write") {
         summary = toolName === "edit" ? "修改完成" : "写入完成";
       } else if (lines.length && (label === "Search" || label === "Task")) {
         summary = `返回 ${lines.length} 行`;
       }
+      if (displayLines.includes(null)) summary += " · WSL 代理警告";
       if (truncated) summary += " · 工具已截断";
       const key = context.keyText("app.tools.expand");
       const hint = key ? `（${key} 展开）` : "";
